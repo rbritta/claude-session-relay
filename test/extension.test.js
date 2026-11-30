@@ -79,13 +79,14 @@ function standIn({ config = {}, folders = [], focused = false } = {}) {
 const windows = [];
 
 /* Activates a fresh copy of the extension in a stand-in; returns the stand-in, its inbox and the window folder. */
-function activate({ config = {}, folders, focused, claudeDir = tmp() } = {}) {
+function activate({ config = {}, folders, focused, claudeDir = tmp(), limits = {} } = {}) {
   const inbox = tmp();
   process.env.CLAUDE_CONFIG_DIR = claudeDir;
   const fake = standIn({ config: { inbox, ...config }, folders: folders || [path.join(tmp(), 'My API')], focused });
   require.cache[FAKE] = { id: FAKE, filename: FAKE, loaded: true, exports: fake.vscode };
   delete require.cache[EXTENSION];
   const ext = require(EXTENSION);
+  Object.assign(ext.limits, limits);
   const ctx = { subscriptions: [] };
   ext.activate(ctx);
   windows.push(ctx);
@@ -115,7 +116,7 @@ test('a window listens under its folder name, beats a heartbeat and removes it o
   assert.strictEqual(beat.version, VERSION);
   assert.strictEqual(beat.pid, process.pid);
   assert.strictEqual(beat.account, w.claudeDir);
-  assert.deepStrictEqual([beat.focused, beat.tabs], [false, []]);
+  assert.deepStrictEqual([beat.focused, beat.tabs, beat.busy], [false, [], null]);
   assert.ok(w.seen.log.some((l) => l.startsWith('listening as "my-api"')));
   dispose(w.ctx);
   assert.ok(!fs.existsSync(path.join(w.dir, '.window.json')));
@@ -159,6 +160,55 @@ test('rename goes through Claude Code\'s own command and puts the clipboard back
   assert.ok(w.seen.commands.some(([id]) => id === 'claude-vscode.renameSessionTab'));
   assert.strictEqual(await w.vscode.env.clipboard.readText(), 'what the user had copied');
   assert.deepStrictEqual(rep.tabs, [{ label: 'Item 7 - review', active: true }]);
+});
+
+test('a rename box that does not close is closed after its deadline, and the next request is served', async () => {
+  const w = activate({ limits: { renameMs: 200 } });
+  let closeBox = () => {};
+  w.vscode.commands.executeCommand = (orig => async (id, ...args) => {
+    await orig(id, ...args);
+    if (id === 'claude-vscode.renameSessionTab') return new Promise((r) => { closeBox = r; });
+    if (id === 'workbench.action.closeQuickOpen') closeBox();
+  })(w.vscode.commands.executeCommand);
+  const rep = await request(w.dir, { action: 'rename', session: SID, name: 'Item 7 - review' });
+  assert.strictEqual(rep.ok, false);
+  assert.match(rep.error, /the rename box did not close in 0\.2s, closed it/);
+  assert.ok(w.seen.commands.some(([id]) => id === 'workbench.action.closeQuickOpen'));
+  assert.strictEqual(await w.vscode.env.clipboard.readText(), 'what the user had copied');
+  assert.strictEqual((await request(w.dir, { action: 'new' })).ok, true, 'the queue moved on');
+});
+
+test('an action that does not end is answered after its deadline, and the next request is served', async () => {
+  const w = activate({ limits: { actionMs: 1000 } });
+  w.vscode.commands.executeCommand = (orig => async (id, ...args) => {
+    if (id === 'claude-vscode.primaryEditor.open' && args[0] === SID) return new Promise(() => {});
+    return orig(id, ...args);
+  })(w.vscode.commands.executeCommand);
+  const rep = await request(w.dir, { action: 'open', session: SID });
+  assert.strictEqual(rep.ok, false);
+  assert.match(rep.error, /timed out after 1s/);
+  assert.strictEqual((await request(w.dir, { action: 'new' })).ok, true, 'the queue moved on');
+});
+
+test('the heartbeat names the request being served, and clears it after the reply', async () => {
+  const w = activate();
+  let release = null;
+  w.vscode.commands.executeCommand = (orig => async (id, ...args) => {
+    if (id === 'claude-vscode.primaryEditor.open' && args[0] === SID) await new Promise((r) => { release = r; });
+    return orig(id, ...args);
+  })(w.vscode.commands.executeCommand);
+  const read = () => { try { return JSON.parse(fs.readFileSync(path.join(w.dir, '.window.json'), 'utf8')); } catch (_) { return {}; } };
+  const id = `${Date.now()}-busy`;
+  relay.writeAtomic(path.join(w.dir, `${id}.json`), { action: 'open', session: SID });
+  for (let i = 0; i < 60 && !release; i++) await sleep(50);
+  const { busy } = read();
+  assert.deepStrictEqual([busy.id, busy.action], [id, 'open']);
+  assert.ok(Date.now() - Date.parse(busy.since) < 5000);
+  release();
+  const done = path.join(w.dir, `${id}.done.json`);
+  for (let i = 0; i < 60 && !fs.existsSync(done); i++) await sleep(50);
+  assert.strictEqual(JSON.parse(fs.readFileSync(done, 'utf8')).ok, true);
+  assert.strictEqual(read().busy, null);
 });
 
 test('closeWindow replies first, then closes the window', async () => {

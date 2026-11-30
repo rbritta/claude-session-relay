@@ -61,6 +61,14 @@ answered `{ "ok": false, "error": "expired: ..." }` and not run.
 
 Replies nobody read and leftover `.tmp` files older than 10 minutes are removed by the window.
 
+A window serves one request at a time, in `id` order, so one that never ends would hold up
+every request behind it. Since 0.3.2 each has a deadline: a `rename` whose title box is still
+open after 10 seconds closes the box and is answered `{ "ok": false, "error": "the rename box
+did not close in 10s, closed it" }`, and any action still running after 60 seconds is answered
+`{ "ok": false, "error": "timed out after 60s" }`. Either way the window goes on to the next
+request. A client that gives up before then can read `busy` in the [heartbeat](#heartbeat) to
+tell a window that is working on something else from one that is gone.
+
 A `new` with `start` adds what happened to the prompt:
 
 ```json
@@ -121,9 +129,13 @@ window closes cleanly:
   "account": "C:\\accounts\\me\\.claude",
   "focused": false,
   "tabs": [{ "label": "Fix flaky tests", "active": true }],
+  "busy": { "id": "1730518211000-a1b2c3", "action": "rename", "since": "2026-11-02T03:29:58.000Z" },
   "at": "2026-11-02T03:30:00.000Z"
 }
 ```
+
+`busy` is the request the window is serving, or `null` when it is idle (since 0.3.2; absent in
+older versions). It is written when the window takes a request and cleared with its reply.
 
 Treat a heartbeat older than ~20 seconds as a window that is gone (crashed, or the
 machine slept).

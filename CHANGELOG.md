@@ -6,6 +6,19 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-11-30
+
+### Fixed
+- **A stuck action no longer holds up the window.** A window serves one request at a time, and a `rename` whose
+  title box never closed (the paste or the Enter did not land with the window in the background) kept every request
+  behind it waiting until someone touched the window. The rename box now gets 10 seconds: then it is closed and the
+  rename is answered with an error. Any action still running after 60 seconds is answered `timed out` as well. In
+  both cases the window goes on to the next request.
+
+### Added
+- The heartbeat says what the window is doing: `busy` is `{ id, action, since }` while a request is being served and
+  `null` otherwise, so a client that gave up waiting can tell a busy window from a gone one.
+
 ## [0.3.1] - 2026-11-14
 
 No change in what the extension does: the project around it.

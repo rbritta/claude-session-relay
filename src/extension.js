@@ -25,7 +25,22 @@ const { HANDOFF } = require('./hook');
 const VERSION = require('../package.json').version;
 const POLL_MS = 1000;
 const BEAT_MS = 5000;
+/*
+ * The window serves one request at a time, so an action that never ends would
+ * hold every request behind it. Each one has a deadline: the rename box gets
+ * `renameMs` to close, any action `actionMs` to finish (a `start` waits up to
+ * 30 s for the new conversation). Exported so the tests can shorten them.
+ */
+const limits = exports.limits = { renameMs: 10000, actionMs: 60000 };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Resolves true when `p` settles within `ms`, false when it does not (its rejection is swallowed either way). */
+const settles = (p, ms) => {
+  let timer;
+  return Promise.race([
+    Promise.resolve(p).then(() => true, () => true),
+    new Promise((r) => { timer = setTimeout(() => r(false), ms); }),
+  ]).finally(() => clearTimeout(timer));
+};
 const log = vscode.window.createOutputChannel('Claude Session Relay');
 
 const isClaudeTab = (t) => !!t && t.input instanceof vscode.TabInputWebview && /claude/i.test(t.input.viewType || '');
@@ -57,12 +72,17 @@ async function tidy() {
  * opens with the current name selected, so the new one goes in through the
  * clipboard (restored afterwards) and Enter confirms. Never in the window the
  * user is typing in.
+ *
+ * If the box is still open after `limits.renameMs` (the paste or the Enter did
+ * not land, which has been seen with the window in the background), it is
+ * closed and the rename fails, so the requests behind it are not held up.
  */
 async function rename(sid, name) {
   if (vscode.window.state.focused) throw new Error('window in use, try again later');
   await openSession(sid);
   await frontTab();
   const before = await vscode.env.clipboard.readText();
+  let stuck = false;
   try {
     await vscode.env.clipboard.writeText(name);
     const box = vscode.commands.executeCommand('claude-vscode.renameSessionTab');
@@ -70,8 +90,13 @@ async function rename(sid, name) {
     await vscode.commands.executeCommand('editor.action.clipboardPasteAction');
     await wait(150);
     await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
-    await box;
+    if (!(await settles(box, limits.renameMs))) {
+      stuck = true;
+      await vscode.commands.executeCommand('workbench.action.closeQuickOpen');
+      await settles(box, 2000);
+    }
   } finally { await vscode.env.clipboard.writeText(before); }
+  if (stuck) throw new Error(`the rename box did not close in ${limits.renameMs / 1000}s, closed it`);
   await wait(500);
   const t = vscode.window.tabGroups.activeTabGroup.activeTab;
   const l = t ? t.label : '';
@@ -149,31 +174,42 @@ exports.activate = (ctx) => {
   relay.ensurePrivateDir(dir);
   log.appendLine(`listening as "${name}" on ${dir}`);
 
+  // the request being served, in the heartbeat: a client that gave up waiting can tell a busy window from a gone one
+  let busy = null;
   const beat = () => {
     try {
       relay.writeAtomic(path.join(dir, '.window.json'), {
         workspace: name, folders, pid: process.pid, version: VERSION, account: process.env.CLAUDE_CONFIG_DIR || null,
-        focused: vscode.window.state.focused, tabs: tabs(), at: new Date().toISOString(),
+        focused: vscode.window.state.focused, tabs: tabs(), busy, at: new Date().toISOString(),
       });
     } catch (e) { log.appendLine(`heartbeat: ${e.message}`); }
   };
 
   const act = async (r, id) => {
-    await tidy();
-    const out = await perform(r, id, dir);
-    await wait(300);
-    await tidy();
-    return out;
+    busy = { id, action: r.action, since: new Date().toISOString() };
+    beat();
+    try {
+      let out;
+      const run = (async () => {
+        await tidy();
+        out = await perform(r, id, dir);
+        await wait(300);
+        await tidy();
+      })();
+      if (!(await settles(run, limits.actionMs))) throw new Error(`timed out after ${limits.actionMs / 1000}s`);
+      await run; // settled: rethrows its error
+      return out;
+    } finally { busy = null; }
   };
-  let busy = false;
+  let serving = false;
   const round = async () => {
-    if (busy) return;
-    busy = true;
+    if (serving) return;
+    serving = true;
     try {
       const next = await relay.serveOnce(dir, act, { tabs, log: (m) => log.appendLine(m), onReply: beat });
       if (next === 'closeWindow') await vscode.commands.executeCommand('workbench.action.closeWindow');
     } catch (e) { log.appendLine(`round: ${e.message}`); }
-    busy = false;
+    serving = false;
   };
   const clean = () => {
     try { for (const f of relay.sweep(dir)) log.appendLine(`removed unread ${f}`); } catch (e) { log.appendLine(`sweep: ${e.message}`); }
