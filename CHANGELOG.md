@@ -6,6 +6,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- The workflows run on `actions/setup-node` 7.2.0 and `softprops/action-gh-release` 3.0.6.
+
 ## [0.3.2] - 2026-11-30
 
 ### Fixed
